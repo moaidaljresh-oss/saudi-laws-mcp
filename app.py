@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import typing
 import urllib.request
 from typing import Annotated
@@ -36,7 +37,8 @@ INSTRUCTIONS = (
     "published in Umm Al-Qura, and amendments after the compilation date may be missing. "
     "For an inheritance question (قسمة تركة، مواريث، فرائض), call faraid_calculate with the living heirs only; "
     "present its table as given and keep its closing caution. If an heir died before the estate was divided, "
-    "use faraid_munasakhat."
+    "use faraid_munasakhat. For official Saudi statistics (GASTAT), use saudi_stats_search, then "
+    "saudi_stats_describe, then saudi_stats_query, and cite the source line it returns."
 )
 
 
@@ -1017,6 +1019,184 @@ def faraid_munasakhat(
     return "\n".join(out)
 
 
+# ---- Saudi official statistics (GASTAT / DataSaudi) ----
+# Adapted from datasaudi-mcp, MIT License, Copyright (c) 2026 Mohsin Shabbir
+# (https://pypi.org/project/datasaudi-mcp/): rewritten without dependencies for this server.
+import difflib as _difflib
+import urllib.error as _uerr
+import urllib.parse as _uparse
+
+_DS_BASE = "https://api.datasaudi.sa/tesseract"
+_DS_TIMEOUT = 9
+_DS_CATALOG = None
+_DS_MAX_ROWS = 500
+_DS_NOTE = "المصدر: الهيئة العامة للإحصاء عبر منصة DataSaudi (api.datasaudi.sa)."
+
+
+def _ds_get(path: str, params: dict) -> dict:
+    url = f"{_DS_BASE}/{path}?" + _uparse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "saudi-laws-mcp (+datasaudi)"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=_DS_TIMEOUT) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except _uerr.HTTPError as e:
+            if e.code in (429, 502, 503) and attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            detail = e.read().decode("utf-8", "replace")[:300]
+            if e.code == 500:
+                raise RuntimeError("الخادم لم يحتمل هذا العدد من التفصيلات (drilldowns)؛ "
+                                   "احذف تفصيلًا واحدًا، فالتصفية (cut) لا تحل هذا.") from None
+            raise RuntimeError(f"DataSaudi HTTP {e.code}: {detail}") from None
+    raise RuntimeError("DataSaudi لا يستجيب الآن؛ أعد المحاولة بعد قليل.")
+
+
+def _ds_catalog() -> dict:
+    global _DS_CATALOG
+    if _DS_CATALOG is None:
+        cubes = _ds_get("cubes", {"locale": "en"}).get("cubes", [])
+        _DS_CATALOG = {c["name"]: c for c in cubes}
+    return _DS_CATALOG
+
+
+def _ds_levels(cube: dict) -> list:
+    return [lvl["name"] for d in cube.get("dimensions", []) for h in d.get("hierarchies", [])
+            for lvl in h.get("levels", [])]
+
+
+def _ds_cube(name: str) -> dict:
+    cat = _ds_catalog()
+    if name not in cat:
+        near = _difflib.get_close_matches(name, list(cat), n=3, cutoff=0.5)
+        raise ValueError(f"لا توجد مجموعة بيانات باسم {name!r}" + (f"؛ لعلك تقصد: {', '.join(near)}" if near else ""))
+    return cat[name]
+
+
+def _ds_table(rows: list) -> dict:
+    cols = []
+    for r in rows:
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+    return {"columns": cols, "rows": [[r.get(c) for c in cols] for r in rows]}
+
+
+def saudi_stats_search(
+    query: Annotated[str, Field(description="English or Arabic words for the topic, e.g. 'population', "
+                                            "'real estate price', 'الأجور'. Empty lists the first 25 datasets")] = "",
+    scope: Annotated[str, Field(description="Where to look: 'catalog' (titles and topics), 'measures' or 'levels'")] = "catalog",
+    offset: Annotated[int, Field(description="Start index for the next page of matches", ge=0)] = 0,
+) -> str:
+    """Search the 277 official Saudi statistical datasets (GASTAT, via DataSaudi): GDP, inflation, prices,
+    trade, population, labour and wages, real-estate price index, and more. Start here, then saudi_stats_describe,
+    then saudi_stats_query."""
+    if scope not in ("catalog", "measures", "levels"):
+        return "النطاق غير معروف؛ المتاح: catalog أو measures أو levels."
+    cat = _ds_catalog()
+    q = query.strip().lower()
+    arabic = bool(re.search(r"[؀-ۿ]", q))
+
+    def hits(qq):
+        out = []
+        for name, c in cat.items():
+            ann = c.get("annotations", {})
+            if scope == "catalog":
+                hay = [name, c.get("caption", ""), ann.get("topic_en", ""), ann.get("subtopic_en", ""),
+                       ann.get("source_name", ""), ann.get("topic_ar", ""), ann.get("subtopic_ar", ""),
+                       ann.get("source_name_ar", ""), ann.get("table_ar", "")]
+            elif scope == "measures":
+                hay = [m["name"] for m in c.get("measures", [])]
+            else:
+                hay = _ds_levels(c)
+            if not qq or any(qq in (h or "").lower() for h in hay):
+                out.append({"name": name, "caption": c.get("caption", name),
+                            "topic": ann.get("topic_ar" if arabic else "topic_en", "")})
+        return out
+
+    found = hits(q)
+    if not found and " " in q:
+        found = hits(q.replace(" ", "_"))
+    cap = 25 if not q else 100
+    page = found[offset:offset + cap]
+    more = offset + len(page) < len(found)
+    return json.dumps({"total_matches": len(found), "returned": len(page), "catalog_size": len(cat),
+                       "complete": not more, "next_offset": offset + len(page) if more else None,
+                       "results": page}, ensure_ascii=False)
+
+
+def saudi_stats_describe(
+    cube: Annotated[str, Field(description="Dataset name exactly as saudi_stats_search returned it")],
+    level: Annotated[str, Field(description="Optional level name whose members (and their IDs) to list, e.g. 'Province'")] = "",
+    locale: Annotated[str, Field(description="Language of member captions: 'ar' or 'en'")] = "ar",
+) -> str:
+    """Show one dataset's levels (dimensions to break the numbers by) and measures; with `level`, also list that
+    level's members and IDs, which saudi_stats_query uses to filter."""
+    c = _ds_cube(cube)
+    out = {"cube": cube, "caption": c.get("caption", cube), "levels": _ds_levels(c),
+           "measures": [m["name"] for m in c.get("measures", [])]}
+    if level:
+        if level not in out["levels"]:
+            return f"لا يوجد مستوى {level!r}؛ المستويات المتاحة: " + "، ".join(out["levels"])
+        rows = _ds_get("data.jsonrecords", {"cube": cube, "locale": "ar" if locale == "ar" else "en",
+                                             "drilldowns": level, "measures": "", "limit": "200,0"}).get("data", [])
+        out["members"] = _ds_table(rows)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def saudi_stats_query(
+    cube: Annotated[str, Field(description="Dataset name from saudi_stats_search")],
+    drilldowns: Annotated[str, Field(description="Comma-separated level names to break the numbers by, e.g. 'Year,Province'")],
+    measures: Annotated[str, Field(description="Comma-separated measure names from saudi_stats_describe")],
+    cut: Annotated[str, Field(description="Optional filter 'Level=memberID', several joined by ';', e.g. 'Province=1;Year=2024'. "
+                                         "Use member IDs from saudi_stats_describe, not captions")] = "",
+    locale: Annotated[str, Field(description="Language of member captions in the rows: 'ar' or 'en'")] = "ar",
+    limit: Annotated[int, Field(description="Rows per call, at most 500", ge=1, le=500)] = 100,
+    offset: Annotated[int, Field(description="Start row, for the next page", ge=0)] = 0,
+) -> str:
+    """Get official Saudi statistics from one dataset as a table. Names are checked against the dataset, because
+    the API silently drops unknown measures and ignores filters on unknown levels. Sum only additive measures across
+    pages, never an index, average or ratio."""
+    c = _ds_cube(cube)
+    levels, valid_m = _ds_levels(c), [m["name"] for m in c.get("measures", [])]
+    dd = [x.strip() for x in drilldowns.split(",") if x.strip()]
+    ms = [x.strip() for x in measures.split(",") if x.strip()]
+    if not dd:
+        return "اذكر مستوى واحدًا على الأقل في drilldowns؛ المتاح: " + "، ".join(levels)
+    for x in dd:
+        if x not in levels:
+            return f"لا يوجد مستوى {x!r} في {cube}؛ المتاح: " + "، ".join(levels)
+    for x in ms:
+        if x not in valid_m:
+            return f"لا يوجد مقياس {x!r} في {cube}؛ المتاح: " + "، ".join(valid_m)
+    params = {"cube": cube, "locale": "ar" if locale == "ar" else "en", "drilldowns": ",".join(dd),
+              "measures": ",".join(ms), "limit": f"{min(limit, _DS_MAX_ROWS)},{offset}"}
+    cuts = {}
+    for part in [p for p in cut.split(";") if p.strip()]:
+        lvl, _, mem = part.partition("=")
+        lvl, mem = lvl.strip(), mem.strip()
+        if lvl not in levels:
+            return f"لا يمكن التصفية على {lvl!r}؛ المستويات المتاحة: " + "، ".join(levels)
+        if lvl in params:
+            return f"اسم المستوى {lvl!r} يتعارض مع معاملات الاستعلام."
+        cuts[lvl] = mem
+    params.update(cuts)
+    try:
+        rows = _ds_get("data.jsonrecords", params).get("data", [])
+    except (TimeoutError, _uerr.URLError):
+        return "الاستعلام واسع جدًا فانتهت المهلة؛ صفِّ على قيمة واحدة (سنة أو منطقة) أو قلّل التفصيلات."
+    n = min(limit, _DS_MAX_ROWS)
+    more = len(rows) >= n
+    if not rows:
+        note = "0 صفوف: الاستعلام صحيح لكن لا بيانات لهذه الشريحة (تحقق من رقم العضو في التصفية)."
+    elif more:
+        note = f"الصفوف {offset + 1}-{offset + len(rows)}، وهناك المزيد: أعد الطلب بـ offset={offset + len(rows)}."
+    else:
+        note = f"{len(rows)} صفًا (كاملة)."
+    return json.dumps({"query": {"cube": cube, "drilldowns": dd, "measures": ms, "cut": cuts or None},
+                       "data": _ds_table(rows), "note": note, "source": _DS_NOTE}, ensure_ascii=False)
+
+
 # ---- MCP over Streamable HTTP (stateless, JSON responses) ----
 TOOLS = {
     "saudi_laws_list_laws": ("قائمة الأنظمة", saudi_laws_list_laws),
@@ -1026,6 +1206,9 @@ TOOLS = {
     "saudi_laws_define": ("التعريفات النظامية", saudi_laws_define),
     "faraid_calculate": ("حاسبة المواريث", faraid_calculate),
     "faraid_munasakhat": ("المناسخات", faraid_munasakhat),
+    "saudi_stats_search": ("البحث في الإحصاءات السعودية", saudi_stats_search),
+    "saudi_stats_describe": ("وصف مجموعة إحصائية", saudi_stats_describe),
+    "saudi_stats_query": ("استعلام إحصائي", saudi_stats_query),
 }
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 _JSON = {int: "integer", str: "string", bool: "boolean", float: "number"}
