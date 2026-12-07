@@ -33,7 +33,10 @@ INSTRUCTIONS = (
     "in Arabic. Start with saudi_laws_search for a topic or saudi_laws_list_laws to find a law, then "
     "saudi_laws_get_article or saudi_laws_get_law_articles to read the exact text. Quote article text verbatim and "
     "cite the law title and article number. The texts are an unofficial compilation; the binding text is the one "
-    "published in Umm Al-Qura, and amendments after the compilation date may be missing."
+    "published in Umm Al-Qura, and amendments after the compilation date may be missing. "
+    "For an inheritance question (قسمة تركة، مواريث، فرائض), call faraid_calculate with the living heirs only; "
+    "present its table as given and keep its closing caution. If an heir died before the estate was divided, "
+    "use faraid_munasakhat."
 )
 
 
@@ -342,6 +345,678 @@ def saudi_laws_define(
 
 
 
+# ---- Inheritance (الفرائض) calculator: Hanbali madhhab, as applied in Saudi courts ----
+from fractions import Fraction as _F
+from itertools import count as _count
+from math import lcm as _lcm
+
+_HEIRS = {
+    "husband": ("الزوج", "m"), "wives": ("الزوجة", "f"),
+    "father": ("الأب", "m"), "mother": ("الأم", "f"), "grandfather": ("الجد (أبو الأب)", "m"),
+    "paternal_grandmother": ("الجدة أم الأب", "f"), "maternal_grandmother": ("الجدة أم الأم", "f"),
+    "sons": ("الابن", "m"), "daughters": ("البنت", "f"),
+    "sons_sons": ("ابن الابن", "m"), "sons_daughters": ("بنت الابن", "f"),
+    "great_grandsons": ("ابن ابن الابن", "m"), "great_granddaughters": ("بنت ابن الابن", "f"),
+    "gg_grandsons": ("ابن ابن ابن الابن", "m"), "gg_granddaughters": ("بنت ابن ابن الابن", "f"),
+    "full_brothers": ("الأخ الشقيق", "m"), "full_sisters": ("الأخت الشقيقة", "f"),
+    "paternal_brothers": ("الأخ لأب", "m"), "paternal_sisters": ("الأخت لأب", "f"),
+    "maternal_brothers": ("الأخ لأم", "m"), "maternal_sisters": ("الأخت لأم", "f"),
+    "full_nephews": ("ابن الأخ الشقيق", "m"), "paternal_nephews": ("ابن الأخ لأب", "m"),
+    "full_uncles": ("العم الشقيق", "m"), "paternal_uncles": ("العم لأب", "m"),
+    "full_cousins": ("ابن العم الشقيق", "m"), "paternal_cousins": ("ابن العم لأب", "m"),
+}
+_LEVELS = [("sons", "daughters"), ("sons_sons", "sons_daughters"), ("great_grandsons", "great_granddaughters"),
+           ("gg_grandsons", "gg_granddaughters")]
+_SPOUSES = ("husband", "wives")
+
+# ذوو الأرحام (first degree from the heir they are placed in the position of)
+_ARHAM = {
+    "daughter_son": ("ابن البنت", "daughters"), "daughter_daughter": ("بنت البنت", "daughters"),
+    "sons_daughter_son": ("ابن بنت الابن", "sons_daughters"), "sons_daughter_daughter": ("بنت بنت الابن", "sons_daughters"),
+    "full_sister_son": ("ابن الأخت الشقيقة", "full_sisters"), "full_sister_daughter": ("بنت الأخت الشقيقة", "full_sisters"),
+    "paternal_sister_son": ("ابن الأخت لأب", "paternal_sisters"), "paternal_sister_daughter": ("بنت الأخت لأب", "paternal_sisters"),
+    "maternal_sibling_son": ("ابن الأخ أو الأخت لأم", "maternal_brothers"),
+    "maternal_sibling_daughter": ("بنت الأخ أو الأخت لأم", "maternal_brothers"),
+    "full_brother_daughter": ("بنت الأخ الشقيق", "full_brothers"), "paternal_brother_daughter": ("بنت الأخ لأب", "paternal_brothers"),
+    "full_nephew_daughter": ("بنت ابن الأخ الشقيق", "full_nephews"), "paternal_nephew_daughter": ("بنت ابن الأخ لأب", "paternal_nephews"),
+    "full_uncle_daughter": ("بنت العم الشقيق", "full_uncles"), "paternal_uncle_daughter": ("بنت العم لأب", "paternal_uncles"),
+    "full_cousin_daughter": ("بنت ابن العم الشقيق", "full_cousins"), "paternal_cousin_daughter": ("بنت ابن العم لأب", "paternal_cousins"),
+    "mothers_father": ("أبو الأم", "mother"),
+    "khal_full": ("الخال الشقيق", "mother"), "khal_paternal": ("الخال لأب", "mother"), "khal_maternal": ("الخال لأم", "mother"),
+    "khala_full": ("الخالة الشقيقة", "mother"), "khala_paternal": ("الخالة لأب", "mother"), "khala_maternal": ("الخالة لأم", "mother"),
+    "amma_full": ("العمة الشقيقة", "father"), "amma_paternal": ("العمة لأب", "father"), "amma_maternal": ("العمة لأم", "father"),
+    "amm_maternal": ("العم لأم", "father"),
+}
+# how the mother's / father's relatives inherit from her / him (they take her / his share as if she / he died)
+_MOTHER_SIDE = {"mothers_father": "father", "khal_full": "full_brothers", "khala_full": "full_sisters",
+                "khal_paternal": "paternal_brothers", "khala_paternal": "paternal_sisters",
+                "khal_maternal": "maternal_brothers", "khala_maternal": "maternal_sisters"}
+_FATHER_SIDE = {"amma_full": "full_sisters", "amma_paternal": "paternal_sisters", "amma_maternal": "maternal_sisters",
+                "amm_maternal": "maternal_brothers"}
+_SIDE_OPTIONS = {"child": ("sons", "daughters"), "son_child": ("sons_sons", "sons_daughters"),
+                 "full_sibling": ("full_brothers", "full_sisters"),
+                 "paternal_sibling": ("paternal_brothers", "paternal_sisters"),
+                 "maternal_sibling": ("maternal_brothers", "maternal_sisters")}
+
+
+def _distribute(R, members, c):
+    units = sum(c[k] * w for k, w in members if c[k])
+    return {k: R * c[k] * w / units for k, w in members if c[k]} if units else {}
+
+
+def faraid_solve(c_in: dict) -> dict:
+    c = {k: int(c_in.get(k, 0) or 0) for k in _HEIRS}
+    fard, why, blocked = {}, {}, {}
+
+    def block(k, reason):
+        if c[k]:
+            blocked[k] = reason
+            c[k] = 0
+
+    # --- descendants, any depth (الفروع) ---
+    Lm = next((i for i, (m, _) in enumerate(_LEVELS) if c[m]), None)
+    desc_group = []
+    if Lm is not None:
+        top_m = _HEIRS[_LEVELS[Lm][0]][0]
+        for m, f in _LEVELS[Lm + 1:]:
+            block(m, f"محجوب ب{top_m}")
+            block(f, f"محجوبة ب{top_m}")
+        desc_group = [(_LEVELS[Lm][0], 2), (_LEVELS[Lm][1], 1)]
+    taken = _F(0)
+    for i in range(Lm if Lm is not None else len(_LEVELS)):
+        f = _LEVELS[i][1]
+        if not c[f]:
+            continue
+        if taken == 0:
+            fard[f] = _F(1, 2) if c[f] == 1 else _F(2, 3)
+            why[f] = "النصف لانفرادها وعدم المعصّب" if c[f] == 1 else "الثلثان لتعددهن وعدم المعصّب"
+            taken = fard[f]
+        elif taken == _F(1, 2):
+            fard[f] = _F(1, 6)
+            why[f] = "السدس تكملة الثلثين"
+            taken = _F(2, 3)
+        elif Lm is not None:
+            desc_group.append((f, 1))
+            why[f] = f"عصّبها {top_m} النازل عنها (القريب المبارك)، للذكر مثل حظ الأنثيين"
+        else:
+            block(f, "محجوبة باستكمال من فوقها الثلثين، ولا معصّب لها")
+    MD = Lm is not None
+    FD = any(c[f] for _, f in _LEVELS)
+    D = MD or FD
+
+    siblings = sum(c[k] for k in ("full_brothers", "full_sisters", "paternal_brothers", "paternal_sisters",
+                                  "maternal_brothers", "maternal_sisters"))
+    spouse = "husband" if c["husband"] else ("wives" if c["wives"] else None)
+    if c["father"]:
+        block("grandfather", "محجوب بالأب")
+    if c["mother"]:
+        block("paternal_grandmother", "محجوبة بالأم")
+        block("maternal_grandmother", "محجوبة بالأم")
+    for k in ("maternal_brothers", "maternal_sisters"):
+        if D:
+            block(k, "محجوب بالفرع الوارث")
+        elif c["father"]:
+            block(k, "محجوب بالأب")
+        elif c["grandfather"]:
+            block(k, "محجوب بالجد")
+    for k in ("full_brothers", "full_sisters", "paternal_brothers", "paternal_sisters"):
+        if MD:
+            block(k, "محجوب بالفرع الوارث الذكر")
+        elif c["father"]:
+            block(k, "محجوب بالأب")
+    jadd_siblings = bool(c["grandfather"]) and (c["full_brothers"] + c["full_sisters"] + c["paternal_brothers"]
+                                                + c["paternal_sisters"]) > 0
+
+    if c["husband"]:
+        fard["husband"] = _F(1, 4) if D else _F(1, 2)
+        why["husband"] = "الربع لوجود الفرع الوارث" if D else "النصف لعدم الفرع الوارث"
+    if c["wives"]:
+        fard["wives"] = _F(1, 8) if D else _F(1, 4)
+        why["wives"] = ("الثمن لوجود الفرع الوارث" if D else "الربع لعدم الفرع الوارث") + (
+            "، يشتركن فيه" if c["wives"] > 1 else "")
+    umariyya = bool(c["mother"] and c["father"] and spouse and not D and siblings < 2)
+    if c["mother"]:
+        if D or siblings >= 2:
+            fard["mother"] = _F(1, 6)
+            why["mother"] = "السدس لوجود الفرع الوارث" if D else "السدس لوجود جمع من الإخوة"
+        elif umariyya:
+            fard["mother"] = (1 - fard[spouse]) / 3
+            why["mother"] = "ثلث الباقي بعد فرض الزوجية (العُمَرية)"
+        else:
+            fard["mother"] = _F(1, 3)
+            why["mother"] = "الثلث لعدم الفرع الوارث وعدم الجمع من الإخوة"
+    gms = [k for k in ("paternal_grandmother", "maternal_grandmother") if c[k]]
+    for k in gms:
+        fard[k] = _F(1, 6) / len(gms)
+        why[k] = "السدس" + (" تشترك فيه الجدتان" if len(gms) == 2 else "")
+    for parent in ("father", "grandfather"):
+        if c[parent] and MD:
+            fard[parent] = _F(1, 6)
+            why[parent] = "السدس فرضًا لوجود الفرع الوارث الذكر"
+        elif c[parent] and FD and not jadd_siblings:
+            fard[parent] = _F(1, 6)
+            why[parent] = "السدس فرضًا لوجود الفرع الوارث الأنثى"
+    mat = c["maternal_brothers"] + c["maternal_sisters"]
+    if mat:
+        total = _F(1, 6) if mat == 1 else _F(1, 3)
+        for k in ("maternal_brothers", "maternal_sisters"):
+            if c[k]:
+                fard[k] = total * c[k] / mat
+                why[k] = "السدس لانفراده" if mat == 1 else "الثلث يشتركون فيه بالسوية ذكرهم كأنثاهم"
+
+    shares, note, special = {}, [], None
+    if jadd_siblings:
+        # --- grandfather with siblings (مذهب زيد، وهو المذهب عند الحنابلة) ---
+        for k in ("full_nephews", "paternal_nephews", "full_uncles", "paternal_uncles", "full_cousins",
+                  "paternal_cousins"):
+            block(k, "محجوب بالجد")
+        fb, fs, pb, ps = (c[k] for k in ("full_brothers", "full_sisters", "paternal_brothers", "paternal_sisters"))
+        fixed = _F(sum(fard.values()))
+        R = 1 - fixed
+        akdariyya = (c["husband"] and c["mother"] and not D and fb + pb == 0 and fs + ps == 1
+                     and set(fard) == {"husband", "mother"})
+        if akdariyya:
+            sis = "full_sisters" if fs else "paternal_sisters"
+            shares = {"husband": _F(9, 27), "mother": _F(6, 27), "grandfather": _F(8, 27), sis: _F(4, 27)}
+            why["grandfather"] = ("الأكدرية: يُفرض له السدس ولها النصف وتعول إلى تسعة، ثم يُقسم نصيبهما بينهما "
+                                  "للذكر مثل حظ الأنثيين")
+            why[sis] = why["grandfather"]
+            special = "الأكدرية"
+        else:
+            units = 2 + 2 * (fb + pb) + fs + ps
+            options = {"المقاسمة": R * 2 / units}
+            if fixed:
+                options["ثلث الباقي"] = R / 3
+                options["سدس جميع المال"] = _F(1, 6)
+            else:
+                options["ثلث جميع المال"] = _F(1, 3)
+            best = max(options, key=lambda k: options[k])
+            g = options[best]
+            if R <= _F(1, 6) and fixed:
+                g, best = _F(1, 6), "سدس جميع المال"
+            shares.update(fard)
+            shares["grandfather"] = g
+            why["grandfather"] = f"الأحظ له مع الإخوة: {best}"
+            S = max(R - g, _F(0))
+            if S == 0:
+                for k in ("full_brothers", "full_sisters", "paternal_brothers", "paternal_sisters"):
+                    block(k, "سقط لاستغراق الفروض مع سدس الجد")
+            elif fb + fs and pb + ps:  # المعادّة
+                if fb:
+                    shares.update(_distribute(S, [("full_brothers", 2), ("full_sisters", 1)], c))
+                    for k in ("full_brothers", "full_sisters"):
+                        if c[k]:
+                            why[k] = "تعصيبًا بعد نصيب الجد (عادّوا الجدَّ بالإخوة لأب)"
+                    for k in ("paternal_brothers", "paternal_sisters"):
+                        block(k, "عُدّ على الجد في المقاسمة ثم حُجب بالأخ الشقيق (المعادّة)")
+                else:
+                    cap = _F(1, 2) if fs == 1 else _F(2, 3)
+                    take = min(S, cap)
+                    shares["full_sisters"] = take
+                    why["full_sisters"] = "تأخذ تمام فرضها بعد نصيب الجد (المعادّة)"
+                    rest = S - take
+                    if rest > 0:
+                        shares.update(_distribute(rest, [("paternal_brothers", 2), ("paternal_sisters", 1)], c))
+                        for k in ("paternal_brothers", "paternal_sisters"):
+                            if c[k]:
+                                why[k] = "ما فضل عن فرض الشقيقة (المعادّة)"
+                    else:
+                        for k in ("paternal_brothers", "paternal_sisters"):
+                            block(k, "عُدّ على الجد ثم لم يبقَ له شيء بعد فرض الشقيقة (المعادّة)")
+            else:
+                mem = [("full_brothers", 2), ("full_sisters", 1), ("paternal_brothers", 2), ("paternal_sisters", 1)]
+                shares.update(_distribute(S, mem, c))
+                for k, _ in mem:
+                    if c[k]:
+                        why[k] = "يقاسمون الجد ما بقي للذكر مثل حظ الأنثيين"
+            special = "الجد والإخوة"
+            if sum(shares.values()) > 1:
+                tot = sum(shares.values())
+                shares = {k: v / tot for k, v in shares.items()}
+    else:
+        groups = [
+            (desc_group, "تعصيبًا: للذكر مثل حظ الأنثيين"),
+            ([("father", 1)], "الباقي تعصيبًا"),
+            ([("grandfather", 1)], "الباقي تعصيبًا"),
+            ([("full_brothers", 2), ("full_sisters", 1)], "تعصيبًا: للذكر مثل حظ الأنثيين"),
+            ([("paternal_brothers", 2), ("paternal_sisters", 1)], "تعصيبًا: للذكر مثل حظ الأنثيين"),
+            ([("full_nephews", 1)], "الباقي تعصيبًا"), ([("paternal_nephews", 1)], "الباقي تعصيبًا"),
+            ([("full_uncles", 1)], "الباقي تعصيبًا"), ([("paternal_uncles", 1)], "الباقي تعصيبًا"),
+            ([("full_cousins", 1)], "الباقي تعصيبًا"), ([("paternal_cousins", 1)], "الباقي تعصيبًا"),
+        ]
+        if FD and not c["full_brothers"] and c["full_sisters"]:
+            groups[3] = ([("full_sisters", 1)], "عصبة مع الغير (مع البنات)")
+        elif FD and not c["full_sisters"] and not c["paternal_brothers"] and c["paternal_sisters"]:
+            groups[4] = ([("paternal_sisters", 1)], "عصبة مع الغير (مع البنات)")
+        if not FD and not c["full_brothers"] and c["full_sisters"]:
+            fard["full_sisters"] = _F(1, 2) if c["full_sisters"] == 1 else _F(2, 3)
+            why["full_sisters"] = "النصف لانفرادها وعدم المعصّب" if c["full_sisters"] == 1 else "الثلثان لتعددهن وعدم المعصّب"
+        if not FD and not c["paternal_brothers"] and c["paternal_sisters"] and not c["full_brothers"]:
+            if c["full_sisters"] == 0:
+                fard["paternal_sisters"] = _F(1, 2) if c["paternal_sisters"] == 1 else _F(2, 3)
+                why["paternal_sisters"] = "النصف لانفرادها" if c["paternal_sisters"] == 1 else "الثلثان لتعددهن"
+            elif c["full_sisters"] == 1:
+                fard["paternal_sisters"] = _F(1, 6)
+                why["paternal_sisters"] = "السدس تكملة الثلثين مع الشقيقة"
+            else:
+                block("paternal_sisters", "محجوبة باستكمال الشقيقات الثلثين، ولا معصّب لها")
+        R = _F(1) - sum(fard.values())
+
+        def asaba(k):
+            if k in ("father", "grandfather"):
+                return bool(c[k]) and not MD
+            return bool(c[k]) and k not in fard
+
+        winner = None
+        for gi, (mem, reason) in enumerate(groups):
+            if not any(asaba(k) for k, _ in mem):
+                continue
+            if winner is None:
+                winner = gi
+                for k, _ in mem:
+                    if asaba(k):
+                        if k in fard:
+                            why[k] += "، والباقي تعصيبًا"
+                        elif k not in why:
+                            why[k] = reason
+            else:
+                first = next(k for k, _ in groups[winner][0] if asaba(k))
+                name = _HEIRS[first][0]
+                for k, _ in mem:
+                    if asaba(k):
+                        block(k, f"محجوب ب{name}" if _HEIRS[k][1] == "m" else f"محجوبة ب{name}")
+        shares = dict(fard)
+        if R < 0:
+            tot = sum(fard.values())
+            shares = {k: v / tot for k, v in fard.items()}
+            if winner is not None:
+                for k, _ in groups[winner][0]:
+                    if asaba(k) and k not in fard:
+                        block(k, "سقط لاستغراق الفروض التركة")
+            special = "العول"
+        elif winner is not None:
+            mem = [(k, w) for k, w in groups[winner][0] if asaba(k)]
+            if R == 0:
+                for k, _ in mem:
+                    if k not in fard:
+                        block(k, "سقط لاستغراق الفروض التركة")
+            else:
+                for k, v in _distribute(R, mem, c).items():
+                    shares[k] = shares.get(k, 0) + v
+        elif R > 0:
+            others = {k: v for k, v in fard.items() if k not in _SPOUSES}
+            if others:
+                rest = 1 - sum(v for k, v in fard.items() if k in _SPOUSES)
+                tot = sum(others.values())
+                for k, v in others.items():
+                    shares[k] = rest * v / tot
+                special = "الرد"
+        if umariyya:
+            special = "العُمَرية"
+    shares = {k: v for k, v in shares.items() if v > 0 and c[k]}
+    per_head = {k: v / c[k] for k, v in shares.items()}
+    awl = None
+    if special in (None, "العول", "العُمَرية") and fard:
+        asl = _lcm(*[v.denominator for v in fard.values()])
+        total = sum(v * asl for v in fard.values())
+        if total > asl:
+            awl = (asl, int(total))
+    base = _lcm(*[v.denominator for v in per_head.values()]) if per_head else 1
+    if awl:
+        base = _lcm(base, awl[1])
+    elif special in (None, "العُمَرية") and fard:
+        base = _lcm(base, _lcm(*[v.denominator for v in fard.values()]))
+    leftover = 1 - sum(shares.values())
+    return {"counts": c, "shares": shares, "per_head": per_head, "why": why, "blocked": blocked,
+            "base": base, "awl": awl, "special": special, "note": note, "leftover": leftover}
+
+
+def _equalize(r, pairs):
+    """ذكرهم كأنثاهم: re-split a brother/sister residuary pair equally per head."""
+    sh, c = dict(r["shares"]), r["counts"]
+    for m, f in pairs:
+        if sh.get(m) and sh.get(f) and f not in ("maternal_sisters",):
+            tot, n = sh[m] + sh[f], c[m] + c[f]
+            sh[m], sh[f] = tot * c[m] / n, tot * c[f] / n
+    return sh
+
+
+def faraid_arham(arham: dict, spouse_key: str | None) -> tuple[list, list]:
+    """Hanbali tanzil. Returns (rows, notes); each row: (label, count, why, share of the whole estate)."""
+    entries, notes = [], []
+    for raw, n in arham.items():
+        n = int(n or 0)
+        if n <= 0:
+            continue
+        key, _, tag = str(raw).partition("@")
+        key = key.strip()
+        if key not in _ARHAM:
+            raise ValueError(f"صنف غير معروف في ذوي الأرحام: {key}")
+        entries.append((key, tag.strip() or "1", n))
+    if not entries:
+        return [], []
+    spouse_share = {"husband": _F(1, 2), "wives": _F(1, 4)}.get(spouse_key, _F(0))
+    R = 1 - spouse_share
+    # the heirs they stand in for (المُدلى بهم)
+    inter = {}
+    for key, tag, n in entries:
+        via = _ARHAM[key][1]
+        inter.setdefault(via, set()).add(tag if via not in ("mother", "father") else "1")
+    counts = {via: len(tags) for via, tags in inter.items()}
+    r = faraid_solve(counts)
+    if r["leftover"] > 0:
+        raise ValueError("تعذّر توزيع ذوي الأرحام على من أدلوا به")
+    rows = []
+    for via, per in r["per_head"].items():
+        group = [(k, t, n) for k, t, n in entries if _ARHAM[k][1] == via]
+        if via in ("mother", "father"):
+            side = _MOTHER_SIDE if via == "mother" else _FATHER_SIDE
+            sub = {}
+            for k, _, n in group:
+                sub[side[k]] = sub.get(side[k], 0) + n
+            r2 = faraid_solve(sub)
+            sh2 = _equalize(r2, [("full_brothers", "full_sisters"), ("paternal_brothers", "paternal_sisters")])
+            tot2 = sum(sh2.values())
+            for k, _, n in group:
+                part = sh2.get(side[k], _F(0)) / tot2 if tot2 else _F(0)
+                same = sum(m for kk, _, m in group if side[kk] == side[k])
+                part = part * n / same
+                who = "الأم" if via == "mother" else "الأب"
+                rows.append((_ARHAM[k][0], n, f"بمنزلة {who}، يأخذ نصيبها كإرثه منها" if via == "mother"
+                             else f"بمنزلة {who}، يأخذ نصيبه كإرثه منه", R * per * part))
+                if not part:
+                    rows[-1] = (_ARHAM[k][0], n, f"محجوب في نصيب {who}", _F(0))
+        else:
+            for tag in sorted({t for _, t, _ in group}):
+                members = [(k, n) for k, t, n in group if t == tag]
+                heads = sum(n for _, n in members)
+                label_via = _HEIRS[via][0] + (f" ({tag})" if len(inter[via]) > 1 else "")
+                for k, n in members:
+                    rows.append((_ARHAM[k][0] + (f" — عن طريق {label_via}" if len(inter[via]) > 1 else ""), n,
+                                 f"بمنزلة {_HEIRS[via][0]}، يأخذ نصيبه" + ("، ذكرهم كأنثاهم" if len(members) > 1 or n > 1 else ""),
+                                 R * per * n / heads))
+    for via in counts:
+        if via not in r["per_head"]:
+            for k, t, n in entries:
+                if _ARHAM[k][1] == via:
+                    rows.append((_ARHAM[k][0], n, f"محجوب لأن {_HEIRS[via][0]} الذي يُدلي به محجوب: "
+                                 + r["blocked"].get(via, ""), _F(0)))
+    if spouse_key:
+        notes.append("فرض الزوجية كاملًا بلا حجب ولا عول، والباقي لذوي الأرحام كما لو انفردوا.")
+    return rows, notes
+
+
+def _base_of(fracs):
+    dens = [f.denominator for f in fracs if f]
+    return _lcm(*dens) if dens else 1
+
+
+def _render(title, head, rows, estate, blocked=None, notes=None, base=None):
+    """rows: (label, count, why, total share of estate)."""
+    per = [t / n for _, n, _, t in rows if t and n]
+    base = base or _base_of(per)
+    out = [f"**{title}**", " ".join(h for h in head if h).replace("{base}", str(base)), ""]
+    for label, n, why, t in rows:
+        if not t:
+            out.append(f"- **{label}{f' (العدد {n})' if n > 1 else ''}**: {why} — لا شيء")
+            continue
+        line = f"- **{label}{f' (العدد {n})' if n > 1 else ''}**: {why} — {t * base} من {base}"
+        if n > 1:
+            line += f" (لكل واحد {t * base / n})"
+        if estate:
+            line += f" = {float(t) * estate:,.2f}" + (f" (لكل واحد {float(t) / n * estate:,.2f})" if n > 1 else "")
+        out.append(line)
+    if blocked:
+        out += ["", "**المحجوبون:**"] + [f"- {k}: {v}" for k, v in blocked]
+    if notes:
+        out += ["", *notes]
+    out += ["", "تنبيه: حساب آلي على المعتمد في المذهب الحنبلي، يُراجع فيه القاضي أو مختص الفرائض قبل الاعتماد."]
+    return "\n".join(out).replace("(لكل واحد", "(لكل فرد")
+
+
+def _solve_rows(counts):
+    r = faraid_solve(counts)
+    rows = [(_HEIRS[k][0], r["counts"][k], r["why"].get(k, ""), r["shares"][k]) for k in _HEIRS if k in r["shares"]]
+    blocked = [(_HEIRS[k][0], v) for k, v in r["blocked"].items()]
+    return r, rows, blocked
+
+
+def _uncertain(counts, scenarios, reserve_label):
+    """Give each present heir the least it gets across scenarios (اليقين) and hold back the rest."""
+    res = [faraid_solve(sc) for _, sc in scenarios]
+    rows = []
+    for k in _HEIRS:
+        if not counts.get(k):
+            continue
+        low = min(r["per_head"].get(k, _F(0)) * counts[k] for r in res)
+        rows.append((_HEIRS[k][0], counts[k], "يُعطى الأقل من نصيبه في كل الاحتمالات (اليقين)" if low else
+                     "لا يُعطى شيئًا الآن لأنه يسقط في بعض الاحتمالات", low))
+    reserve = 1 - sum(t for *_, t in rows)
+    detail = []
+    for (label, _), r in zip(scenarios, res):
+        detail.append(f"- {label}: " + "، ".join(f"{_HEIRS[k][0]} {v}" for k, v in r["shares"].items()))
+    return rows, reserve, detail
+
+
+def faraid_calculate(
+    husband: Annotated[bool, Field(description="Husband is alive (the deceased is a woman)")] = False,
+    wives: Annotated[int, Field(description="Number of wives alive (0-4; the deceased is a man)", ge=0, le=4)] = 0,
+    father: Annotated[bool, Field(description="Father is alive")] = False,
+    mother: Annotated[bool, Field(description="Mother is alive")] = False,
+    grandfather: Annotated[bool, Field(description="Paternal grandfather (father's father) is alive")] = False,
+    paternal_grandmother: Annotated[bool, Field(description="Father's mother is alive")] = False,
+    maternal_grandmother: Annotated[bool, Field(description="Mother's mother is alive")] = False,
+    sons: Annotated[int, Field(description="Sons", ge=0)] = 0,
+    daughters: Annotated[int, Field(description="Daughters", ge=0)] = 0,
+    sons_sons: Annotated[int, Field(description="Son's sons", ge=0)] = 0,
+    sons_daughters: Annotated[int, Field(description="Son's daughters", ge=0)] = 0,
+    great_grandsons: Annotated[int, Field(description="Sons of a son's son (ابن ابن الابن)", ge=0)] = 0,
+    great_granddaughters: Annotated[int, Field(description="Daughters of a son's son (بنت ابن الابن)", ge=0)] = 0,
+    gg_grandsons: Annotated[int, Field(description="ابن ابن ابن الابن", ge=0)] = 0,
+    gg_granddaughters: Annotated[int, Field(description="بنت ابن ابن الابن", ge=0)] = 0,
+    full_brothers: Annotated[int, Field(description="Full brothers", ge=0)] = 0,
+    full_sisters: Annotated[int, Field(description="Full sisters", ge=0)] = 0,
+    paternal_brothers: Annotated[int, Field(description="Paternal half-brothers (same father only)", ge=0)] = 0,
+    paternal_sisters: Annotated[int, Field(description="Paternal half-sisters", ge=0)] = 0,
+    maternal_brothers: Annotated[int, Field(description="Maternal half-brothers (same mother only)", ge=0)] = 0,
+    maternal_sisters: Annotated[int, Field(description="Maternal half-sisters", ge=0)] = 0,
+    full_nephews: Annotated[int, Field(description="Sons of full brothers", ge=0)] = 0,
+    paternal_nephews: Annotated[int, Field(description="Sons of paternal half-brothers", ge=0)] = 0,
+    full_uncles: Annotated[int, Field(description="Father's full brothers", ge=0)] = 0,
+    paternal_uncles: Annotated[int, Field(description="Father's paternal half-brothers", ge=0)] = 0,
+    full_cousins: Annotated[int, Field(description="Sons of full paternal uncles", ge=0)] = 0,
+    paternal_cousins: Annotated[int, Field(description="Sons of the father's paternal half-brothers", ge=0)] = 0,
+    arham: Annotated[dict | None, Field(
+        description="ذوو الأرحام, used only when no heir other than a spouse exists: {category: count}. Categories: "
+                    + ", ".join(_ARHAM) + ". When relatives of one category come through different people, "
+                    "tag each with @n, e.g. {'daughter_son@1': 1, 'daughter_daughter@2': 2} = a son of one daughter "
+                    "and two daughters of another daughter. Untagged entries of the same kind are taken to come "
+                    "through one person.",
+        schema={"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}})] = None,
+    fetus: Annotated[str, Field(description="An unborn heir (الحمل): its relation to the deceased, one of "
+                                            "child, son_child, full_sibling, paternal_sibling, maternal_sibling")] = "",
+    missing: Annotated[str, Field(description="A missing heir (المفقود): the heir key of one missing person, e.g. "
+                                              "'sons' or 'full_brothers'; do not count him in that field")] = "",
+    khuntha: Annotated[str, Field(description="An intersex heir (الخنثى المشكل), not counted elsewhere: one of child, "
+                                              "son_child, full_sibling, paternal_sibling")] = "",
+    khuntha_final: Annotated[bool, Field(description="True when the khuntha died or came of age with no sign "
+                                                     "(half a male's and half a female's share); False while "
+                                                     "clarity is still hoped for (certainty now, the rest held)")] = False,
+    estate: Annotated[float, Field(description="Net estate after funeral costs, debts and any bequest (optional)", ge=0)] = 0.0,
+) -> str:
+    """Divide an estate among Islamic heirs (الفرائض) by the Hanbali madhhab, the one applied in Saudi courts.
+
+    Give only living heirs. Covers fixed shares, residuaries, exclusion (الحجب) at every level of a son's
+    descendants (القريب المبارك), العول، الرد، العمريتين، المشتركة (no sharing in the Hanbali madhhab), the
+    grandfather with siblings (مذهب زيد، المعادّة، الأكدرية), ذوو الأرحام by التنزيل, الحمل، المفقود،
+    الخنثى المشكل. For an heir who died before the estate was divided (المناسخات) use faraid_munasakhat.
+    """
+    loc = dict(locals())
+    if husband and wives:
+        return "لا يجتمع زوج وزوجة في مسألة واحدة: الزوج يرث زوجته، والزوجات يرثن زوجهن."
+    counts = {k: (1 if loc[k] is True else (0 if loc[k] is False else int(loc[k]))) for k in _HEIRS}
+    specials = [x for x in (fetus, missing, khuntha) if x]
+    if len(specials) > 1:
+        return "احسب الحمل والمفقود والخنثى كلًّا في مسألة مستقلة؛ اجتماع أكثر من واحد منها لا تدعمه الحاسبة."
+    if specials and arham:
+        return "ذوو الأرحام لا يرثون مع وجود وارث محتمل (حمل أو مفقود أو خنثى)؛ احسبها بعد اتضاح حاله."
+    title = "قسمة التركة على المذهب الحنبلي"
+
+    if fetus or khuntha:
+        opt = fetus or khuntha
+        if opt not in _SIDE_OPTIONS or (khuntha and opt == "maternal_sibling"):
+            return "قيمة غير معروفة؛ المتاح: " + "، ".join(_SIDE_OPTIONS)
+        m, f = _SIDE_OPTIONS[opt]
+
+        def plus(dm, df):
+            sc = dict(counts)
+            sc[m] += dm
+            sc[f] += df
+            return sc
+    if fetus:
+        scen = [("إن نزل ميتًا", plus(0, 0)), ("ذكر", plus(1, 0)), ("أنثى", plus(0, 1)), ("ذكران", plus(2, 0)),
+                ("أنثيان", plus(0, 2)), ("ذكر وأنثى", plus(1, 1))]
+        rows, reserve, detail = _uncertain(counts, scen, "الحمل")
+        two_m = faraid_solve(scen[3][1])["shares"]
+        two_f = faraid_solve(scen[4][1])["shares"]
+        fetus_max = max(two_m.get(m, _F(0)), two_f.get(f, _F(0)))
+        rows.append(("الموقوف حتى الوضع", 1, f"يوقف للحمل الأكثر من إرث ذكرين أو أنثيين ({fetus_max} من التركة)، "
+                     "وما فضل عنه يُرد على الورثة بعد الوضع", reserve))
+        return _render(title + " — مع حمل", ["تُقسم الآن من {base}."], rows, estate,
+                       notes=["**الاحتمالات:**", *detail,
+                              "فإذا وُلد أخذ نصيبه، ورُدّ ما بقي على مستحقه، وإن أعوز شيئًا رجع به."])
+    if missing:
+        if missing not in _HEIRS:
+            return "اكتب نوع المفقود بمفتاح وارث، مثل sons أو full_brothers."
+        alive = dict(counts)
+        alive[missing] += 1
+        rows, reserve, detail = _uncertain(counts, [("على أنه حي", alive), ("على أنه ميت", counts)], "المفقود")
+        mshare = faraid_solve(alive)["per_head"].get(missing, _F(0))
+        rows.append(("الموقوف حتى يتبين حال المفقود", 1, f"نصيب المفقود إن كان حيًا ({mshare} من التركة) "
+                     "وما زاد على يقين الورثة", reserve))
+        return _render(title + " — مع مفقود", ["تُقسم الآن من {base}."], rows, estate,
+                       notes=["**الاحتمالات:**", *detail,
+                              "فإن قدم حيًا أخذ نصيبه، وإلا فحكمه حكم ماله ويُرد الموقوف على مستحقه. "
+                              "وللورثة أن يصطلحوا على ما زاد عن حق المفقود فيقتسموه."])
+    if khuntha:
+        male, female = faraid_solve(plus(1, 0)), faraid_solve(plus(0, 1))
+        if khuntha_final:
+            rows = []
+            for k in _HEIRS:
+                if counts.get(k):
+                    t = (male["per_head"].get(k, _F(0)) + female["per_head"].get(k, _F(0))) * counts[k] / 2
+                    rows.append((_HEIRS[k][0], counts[k], "نصف نصيبه على تقدير الخنثى ذكرًا ونصفه على تقديره أنثى", t))
+            km = male["per_head"].get(m, _F(0))
+            kf = female["per_head"].get(f, _F(0))
+            rows.append(("الخنثى المشكل", 1, "نصف ميراث ذكر ونصف ميراث أنثى", (km + kf) / 2))
+            return _render(title + " — مع خنثى مشكل", ["تصح من {base}."], rows, estate)
+        rows, reserve, detail = _uncertain(counts, [("على أنه ذكر", plus(1, 0)), ("على أنه أنثى", plus(0, 1))], "")
+        low = min(male["per_head"].get(m, _F(0)), female["per_head"].get(f, _F(0)))
+        rows.append(("الخنثى", 1, "يُعطى الأقل من نصيبه ذكرًا وأنثى (اليقين)", low))
+        rows.append(("الموقوف حتى يتضح حاله", 1, "", reserve - low))
+        return _render(title + " — مع خنثى يُرجى اتضاحه", ["تُقسم الآن من {base}."], rows, estate,
+                       notes=["**الاحتمالات:**", *detail,
+                              "فإن مات أو بلغ بلا علامة أخذ نصف ميراث ذكر ونصف ميراث أنثى."])
+
+    if not any(counts.values()) and not arham:
+        return "أدخل الورثة الأحياء أولًا."
+    r, rows, blocked = _solve_rows(counts)
+    notes = []
+    non_spouse = [k for k in r["shares"] if k not in _SPOUSES]
+    spouse_key = "husband" if counts["husband"] else ("wives" if counts["wives"] else None)
+    if arham and non_spouse:
+        notes.append("ذوو الأرحام المذكورون لا يرثون لوجود صاحب فرض أو عصبة غير الزوجين.")
+    elif arham:
+        arows, anotes = faraid_arham(arham, spouse_key)
+        if spouse_key:
+            sp = _F(1, 2) if spouse_key == "husband" else _F(1, 4)
+            rows = [(_HEIRS[spouse_key][0], counts[spouse_key], "فرض الزوجية كاملًا مع ذوي الأرحام", sp)]
+        else:
+            rows = []
+        rows += arows
+        return _render(title + " — ذوو الأرحام بالتنزيل", ["تصح من {base}."], rows, estate, blocked, anotes)
+    if r["leftover"] > 0:
+        notes.append("الباقي بعد فرض الزوجية لذوي الأرحام إن وُجدوا، وإلا لبيت المال؛ ولا يُرد على الزوجين في "
+                     "المذهب. اذكر ذوي الأرحام لتُحسب أنصبتهم." if spouse_key else
+                     "لا وارث من أصحاب الفروض ولا العصبات؛ التركة لذوي الأرحام إن وُجدوا، وإلا لبيت المال.")
+    head = []
+    if r["awl"]:
+        head.append(f"أصل المسألة {r['awl'][0]} وعالت إلى {r['awl'][1]}، وتصح من " + "{base}.")
+    else:
+        head.append("تصح المسألة من {base}.")
+    if r["special"] and r["special"] != "العول":
+        head.append(f"المسألة من باب: {r['special']}.")
+    if r["leftover"] > 0:
+        rows.append(("الباقي", 1, "لذوي الأرحام أو بيت المال", r["leftover"]))
+    return _render(title, head, rows, estate, blocked, notes, base=_lcm(r["base"], _base_of(
+        [t / n for _, n, _, t in rows if t and n])))
+
+
+def faraid_munasakhat(
+    deaths: Annotated[list, Field(
+        description="The deaths in order. The first is the original deceased; each later one is an heir who died "
+                    "before the estate was divided. Each item: {'name': the deceased's name (required from the "
+                    "second on, and it must be a name given among earlier heirs), 'heirs': {heir key: count, or a "
+                    "list of names}}. Heir keys are those of faraid_calculate. Name every heir who appears again, "
+                    "dies later, or inherits in more than one problem, so their shares are added together.",
+        schema={"type": "array", "minItems": 2, "items": {"type": "object", "properties": {
+            "name": {"type": "string"}, "heirs": {"type": "object"}}, "required": ["heirs"]}})],
+    estate: Annotated[float, Field(description="Net estate of the first deceased (optional)", ge=0)] = 0.0,
+) -> str:
+    """المناسخات: an heir dies before the first estate is divided. Solves each death in turn on the Hanbali
+    madhhab and gathers everyone's share into one combined problem (الجامعة)."""
+    totals, order, lines = {}, [], []
+    auto = _count(1)
+    for i, d in enumerate(deaths):
+        name = (d.get("name") or "").strip()
+        heirs = d.get("heirs") or {}
+        counts, names = {}, {}
+        for k, v in heirs.items():
+            if k not in _HEIRS:
+                return f"مفتاح وارث غير معروف: {k}"
+            if isinstance(v, list):
+                names[k] = [str(x).strip() for x in v]
+                counts[k] = len(v)
+            else:
+                counts[k] = int(v)
+        if i == 0:
+            amount = _F(1)
+            label = name or "الميت الأول"
+        else:
+            if name not in totals:
+                return f"«{name}» ليس من الورثة المسمَّين في المسائل السابقة؛ سمِّه في ورثة من قبله."
+            amount = totals.pop(name)
+            order.remove(name)
+            label = name
+        r = faraid_solve(counts)
+        part = [f"**المسألة {i + 1}: {label}** — تصح من {r['base']}" + (f"، ونصيبه من الأولى {amount}" if i else "")]
+        for k in _HEIRS:
+            if k not in r["shares"]:
+                continue
+            n = r["counts"][k]
+            people = names.get(k) or [f"{_HEIRS[k][0]} {next(auto)} (ورثة {label})" for _ in range(n)]
+            for p in people:
+                totals[p] = totals.get(p, _F(0)) + amount * r["per_head"][k]
+                if p not in order:
+                    order.append(p)
+            part.append(f"- {_HEIRS[k][0]}{f' (العدد {n})' if n > 1 else ''}: {r['why'].get(k, '')} — "
+                        f"{r['shares'][k] * r['base']} من {r['base']}")
+        if r["leftover"] > 0:
+            part.append(f"- الباقي ({r['leftover']}) لذوي الأرحام أو بيت المال")
+            totals[f"الباقي من مسألة {label}"] = amount * r["leftover"]
+            order.append(f"الباقي من مسألة {label}")
+        for k, v in r["blocked"].items():
+            part.append(f"- {_HEIRS[k][0]}: {v}")
+        lines += part + [""]
+    base = _base_of(list(totals.values()))
+    out = ["**المناسخات على المذهب الحنبلي**", "", *lines, f"**الجامعة: تصح من {base}**"]
+    for p in order:
+        t = totals[p]
+        out.append(f"- {p}: {t * base} من {base}" + (f" = {float(t) * estate:,.2f}" if estate else ""))
+    out += ["", "تنبيه: حساب آلي على المعتمد في المذهب الحنبلي، يُراجع فيه القاضي أو مختص الفرائض قبل الاعتماد."]
+    return "\n".join(out)
+
+
 # ---- MCP over Streamable HTTP (stateless, JSON responses) ----
 TOOLS = {
     "saudi_laws_list_laws": ("قائمة الأنظمة", saudi_laws_list_laws),
@@ -349,6 +1024,8 @@ TOOLS = {
     "saudi_laws_get_article": ("نص مادة", saudi_laws_get_article),
     "saudi_laws_get_law_articles": ("مواد نظام متتابعة", saudi_laws_get_law_articles),
     "saudi_laws_define": ("التعريفات النظامية", saudi_laws_define),
+    "faraid_calculate": ("حاسبة المواريث", faraid_calculate),
+    "faraid_munasakhat": ("المناسخات", faraid_munasakhat),
 }
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 _JSON = {int: "integer", str: "string", bool: "boolean", float: "number"}
@@ -369,7 +1046,7 @@ def _schema(fn) -> dict:
         if typing.get_origin(ann) in (typing.Union, getattr(__import__("types"), "UnionType", None)):
             args = [a for a in typing.get_args(ann) if a is not type(None)]
             nullable, ann = True, args[0]
-        prop = {"type": _JSON[ann]}
+        prop = dict(meta["schema"]) if "schema" in meta else {"type": _JSON[ann]}
         if nullable:
             prop["type"] = [prop["type"], "null"]
         if "description" in meta:
