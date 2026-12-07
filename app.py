@@ -38,7 +38,9 @@ INSTRUCTIONS = (
     "For an inheritance question (قسمة تركة، مواريث، فرائض), call faraid_calculate with the living heirs only; "
     "present its table as given and keep its closing caution. If an heir died before the estate was divided, "
     "use faraid_munasakhat. For official Saudi statistics (GASTAT), use saudi_stats_search, then "
-    "saudi_stats_describe, then saudi_stats_query, and cite the source line it returns."
+    "saudi_stats_describe, then saudi_stats_query, and cite the source line it returns. For how Saudi commercial "
+    "courts ruled on a dispute or applied an article, use saudi_cases_search then saudi_cases_get; these cases "
+    "have no official numbers, so never present the index number as a court case number."
 )
 
 
@@ -1197,6 +1199,113 @@ def saudi_stats_query(
                        "data": _ds_table(rows), "note": note, "source": _DS_NOTE}, ensure_ascii=False)
 
 
+# ---- Saudi commercial court judgments (ALARB dataset) ----
+# Data: ALARB, THIQAH-RD / HarethahMo on Hugging Face, Apache License 2.0
+# (https://huggingface.co/datasets/HarethahMo/ALARB, https://www.apache.org/licenses/LICENSE-2.0).
+# Re-packed here as a SQLite full-text index (cases.db.gz); statute texts dropped, references kept.
+import gzip as _gzip
+import shutil as _shutil
+
+CASES_URL = os.environ.get(
+    "CASES_DB_URL", "https://raw.githubusercontent.com/moaidaljresh-oss/saudi-laws-mcp/main/cases.db.gz")
+CASES_PATH = os.path.join(DATA_DIR, "cases.db")
+_cases_db = None
+_cases_lock = threading.Lock()
+CASES_NOTE = ("المصدر: مجموعة ALARB (ثقة، رخصة Apache-2.0) لأحكام المحاكم التجارية السعودية المنشورة في وزارة العدل. "
+              "القضايا بلا أرقام ولا تواريخ صدور، فلا يُستشهد بها برقم؛ وراجع نص المادة من saudi_laws_get_article.")
+
+
+def _cases() -> sqlite3.Connection:
+    global _cases_db
+    with _cases_lock:
+        if _cases_db is None:
+            if not os.path.exists(CASES_PATH):
+                os.makedirs(DATA_DIR, exist_ok=True)
+                local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cases.db.gz")
+                gz = local if os.path.exists(local) else CASES_PATH + ".gz"
+                if gz != local:
+                    urllib.request.urlretrieve(CASES_URL, gz + ".part")
+                    os.replace(gz + ".part", gz)
+                with _gzip.open(gz, "rb") as fi, open(CASES_PATH + ".part", "wb") as fo:
+                    _shutil.copyfileobj(fi, fo, 1 << 20)
+                os.replace(CASES_PATH + ".part", CASES_PATH)
+            _cases_db = sqlite3.connect(CASES_PATH, check_same_thread=False)
+            _cases_db.row_factory = sqlite3.Row
+    return _cases_db
+
+
+def _case_refs(row) -> str:
+    refs = json.loads(row["laws"] or "[]")
+    return "؛ ".join(f"{law} م{art}" for law, art in refs) or "—"
+
+
+def _law_filter(law: str, article: str) -> tuple[str, list]:
+    if not law.strip():
+        return "", []
+    sql = " AND id IN (SELECT case_id FROM case_laws WHERE law_norm LIKE ?"
+    args = [f"%{normalize(law)}%"]
+    if article.strip():
+        sql += " AND (article = ? OR article LIKE ?)"
+        a = article.strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+        args += [a, f"{a}/%"]
+    return sql + ")", args
+
+
+def saudi_cases_search(
+    query: Annotated[str, Field(description="Arabic words describing the dispute or point of law, e.g. "
+                                            "'فسخ عقد توريد لعدم السداد' or 'التعويض عن أضرار التقاضي'. "
+                                            "May be empty when law is given")] = "",
+    law: Annotated[str, Field(description="Optional: only cases citing this law, e.g. 'نظام الإثبات'")] = "",
+    article: Annotated[str, Field(description="Optional, with law: only cases citing this article number")] = "",
+    limit: Annotated[int, Field(description="Cases to return", ge=1, le=15)] = 5,
+    offset: Annotated[int, Field(description="Skip this many results, for the next page", ge=0)] = 0,
+) -> str:
+    """Find Saudi commercial court judgments (13,341 cases) by facts, reasoning or verdict, and/or by the statute
+    article the court applied. Returns case numbers in this index, the verdict and an excerpt; open one with
+    saudi_cases_get."""
+    db = _cases()
+    lsql, largs = _law_filter(law, article)
+    toks = query_tokens(query) if query.strip() else []
+    if not toks and not lsql:
+        return "اكتب وصف المسألة، أو حدد نظامًا (ومادة) لعرض القضايا التي طبّقته."
+    rows = []
+    if toks:
+        for joiner in (" AND ", " OR "):
+            match = joiner.join(f'"{t}"*' for t in toks)
+            rows = db.execute(
+                "SELECT c.*, bm25(cases_fts, 1.0, 1.5, 2.0) AS score FROM cases_fts JOIN cases c ON c.id = cases_fts.rowid "
+                f"WHERE cases_fts MATCH ?{lsql.replace(' id IN', ' c.id IN')} ORDER BY score LIMIT ? OFFSET ?",
+                [match, *largs, limit, offset]).fetchall()
+            if rows:
+                break
+    else:
+        rows = db.execute(f"SELECT * FROM cases WHERE 1{lsql} ORDER BY id LIMIT ? OFFSET ?",
+                          [*largs, limit, offset]).fetchall()
+    if not rows:
+        return "لا قضايا مطابقة؛ جرّب كلمات أخرى أو أقل، أو احذف قيد النظام." + f"\n\n{CASES_NOTE}"
+    out = []
+    for r in rows:
+        facts = r["facts"].replace("\n", " ")
+        out.append(f"**قضية رقم {r['id']}**\n- الحكم: {r['verdict']}\n- من الوقائع: {facts[:350]}"
+                   f"{'…' if len(facts) > 350 else ''}\n- المواد المطبّقة: {_case_refs(r)}")
+    more = f"\n\nللمزيد: offset={offset + len(rows)}" if len(rows) == limit else ""
+    return "\n\n".join(out) + more + f"\n\n{CASES_NOTE}"
+
+
+def saudi_cases_get(
+    case_id: Annotated[int, Field(description="Case number as saudi_cases_search returned it", ge=1)],
+) -> str:
+    """Read one Saudi commercial court judgment in full: the facts, the court's reasoning, the verdict and the
+    statute articles applied."""
+    r = _cases().execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+    if not r:
+        return "لا توجد قضية بهذا الرقم في الفهرس (1–13341)."
+    facts = "\n".join(f"{i}. {x}" for i, x in enumerate(r["facts"].split("\n"), 1))
+    reas = "\n".join(f"{i}. {x}" for i, x in enumerate(r["reasoning"].split("\n"), 1))
+    return (f"**قضية رقم {r['id']} — المحكمة التجارية**\n\n**الوقائع:**\n{facts}\n\n**التسبيب:**\n{reas}\n\n"
+            f"**الحكم:** {r['verdict']}\n\n**المواد المطبّقة:** {_case_refs(r)}\n\n{CASES_NOTE}")
+
+
 # ---- MCP over Streamable HTTP (stateless, JSON responses) ----
 TOOLS = {
     "saudi_laws_list_laws": ("قائمة الأنظمة", saudi_laws_list_laws),
@@ -1209,6 +1318,8 @@ TOOLS = {
     "saudi_stats_search": ("البحث في الإحصاءات السعودية", saudi_stats_search),
     "saudi_stats_describe": ("وصف مجموعة إحصائية", saudi_stats_describe),
     "saudi_stats_query": ("استعلام إحصائي", saudi_stats_query),
+    "saudi_cases_search": ("البحث في أحكام المحاكم التجارية", saudi_cases_search),
+    "saudi_cases_get": ("نص حكم تجاري", saudi_cases_get),
 }
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 _JSON = {int: "integer", str: "string", bool: "boolean", float: "number"}
