@@ -40,7 +40,10 @@ INSTRUCTIONS = (
     "use faraid_munasakhat. For official Saudi statistics (GASTAT), use saudi_stats_search, then "
     "saudi_stats_describe, then saudi_stats_query, and cite the source line it returns. For how Saudi commercial "
     "courts ruled on a dispute or applied an article, use saudi_cases_search then saudi_cases_get; these cases "
-    "have no official numbers, so never present the index number as a court case number."
+    "have no official numbers, so never present the index number as a court case number. "
+    "For published judgments with official numbers, including appeal and Supreme Court rulings and the Board of "
+    "Grievances (administrative judiciary), use saudi_judgments_search then saudi_judgments_get, and cite the "
+    "court, the judgment number and the date it gives, never the id in square brackets."
 )
 
 
@@ -1306,6 +1309,182 @@ def saudi_cases_get(
             f"**الحكم:** {r['verdict']}\n\n**المواد المطبّقة:** {_case_refs(r)}\n\n{CASES_NOTE}")
 
 
+# ---- Saudi court judgments from the official portals (MOJ legal portal + Board of Grievances) ----
+# Pulled from laws.moj.gov.sa (البوابة القانونية، وزارة العدل) and bog.gov.sa (المدونات القضائية، ديوان المظالم),
+# which publish them as open data. Built by scripts/build_judgments.py: an index (metadata, excerpts, FTS5) plus
+# full texts in shards of 200, all under data/judgments/<version>/ and fetched on demand.
+JUDG_VERSION = "v1"
+JUDG_BASE = os.environ.get(
+    "JUDGMENTS_BASE_URL",
+    f"https://raw.githubusercontent.com/moaidaljresh-oss/saudi-laws-mcp/main/data/judgments/{JUDG_VERSION}")
+JUDG_DIR = os.path.join(DATA_DIR, "judgments", JUDG_VERSION)
+_judg_db = None
+_judg_lock = threading.Lock()
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_CT = {"ابتدائي": 1, "استئناف": 2, "عليا": 3}
+JUDG_NOTE = ("المصدر: البوابة القانونية لوزارة العدل (laws.moj.gov.sa) والمدونات القضائية لديوان المظالم (bog.gov.sa)، "
+             "منشورة بياناتٍ مفتوحة. أسماء الخصوم محجوبة في الأصل. الموقعان لا يفتحان إلا من داخل المملكة.")
+
+
+def _fetch(url: str, dest: str) -> None:
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with urllib.request.urlopen(url, timeout=120) as r, open(dest + ".part", "wb") as f:
+        _shutil.copyfileobj(r, f, 1 << 20)
+    os.replace(dest + ".part", dest)
+
+
+def _judg() -> sqlite3.Connection:
+    global _judg_db
+    with _judg_lock:
+        if _judg_db is None:
+            path = os.path.join(JUDG_DIR, "judgments.db")
+            if not os.path.exists(path):
+                os.makedirs(JUDG_DIR, exist_ok=True)
+                with urllib.request.urlopen(f"{JUDG_BASE}/judgments.db.gz", timeout=300) as r, \
+                        _gzip.GzipFile(fileobj=r) as gz, open(path + ".part", "wb") as f:
+                    _shutil.copyfileobj(gz, f, 1 << 20)
+                os.replace(path + ".part", path)
+            _judg_db = sqlite3.connect(path, check_same_thread=False)
+            _judg_db.row_factory = sqlite3.Row
+    return _judg_db
+
+
+def _judg_body(jid: int) -> dict:
+    shard = jid // int(_judg().execute("SELECT v FROM info WHERE k = 'shard'").fetchone()[0])
+    path = os.path.join(JUDG_DIR, "bodies", f"{shard:04d}.json.gz")
+    if not os.path.exists(path):
+        _fetch(f"{JUDG_BASE}/bodies/{shard:04d}.json.gz", path)
+    with _gzip.open(path, "rt", encoding="utf-8") as f:
+        return json.load(f).get(str(jid), {})
+
+
+def _judg_label(r) -> str:
+    if r["src"] == "bog":
+        kind = f" — {r['level']}" if r["level"] else ""
+        return f"ديوان المظالم{kind}"
+    level = {"ابتدائي": "الدرجة الأولى", "استئناف": "الاستئناف", "عليا": "المحكمة العليا"}.get(r["level"], "")
+    return f"{r['court'] or 'وزارة العدل'}، {r['city'] or ''} ({level})".replace("، (", " (")
+
+
+def _judg_link(r) -> str:
+    if r["src"] == "moj":
+        return f"https://laws.moj.gov.sa/ar/JudicialDecisionsList/{_CT.get(r['level'], 1)}/{r['key']}"
+    return "https://www.bog.gov.sa" + _uparse.quote(r["pdf"] or "")
+
+
+def saudi_judgments_search(
+    query: Annotated[str, Field(description="Arabic words describing the dispute or point of law, e.g. "
+                                            "'إلغاء قرار إداري بالفصل' or 'فسخ عقد مقاولة'. May be empty when "
+                                            "number or another filter is given")] = "",
+    source: Annotated[str, Field(description="all, moj (وزارة العدل: commercial and other courts, all three "
+                                             "levels) or bog (ديوان المظالم: administrative, plus older "
+                                             "commercial and criminal collections)")] = "all",
+    level: Annotated[str, Field(description="Optional. For moj: ابتدائي, استئناف or عليا. For bog: إداري, "
+                                            "تجاري or جزائي")] = "",
+    court: Annotated[str, Field(description="Optional court name, e.g. 'المحكمة التجارية' or 'المحكمة العمالية'")] = "",
+    city: Annotated[str, Field(description="Optional city, e.g. 'الرياض'")] = "",
+    year_from: Annotated[int, Field(description="Optional Hijri year, from", ge=0)] = 0,
+    year_to: Annotated[int, Field(description="Optional Hijri year, to", ge=0)] = 0,
+    number: Annotated[str, Field(description="Optional judgment, case or appeal number, in part or whole")] = "",
+    limit: Annotated[int, Field(description="Judgments to return", ge=1, le=15)] = 5,
+    offset: Annotated[int, Field(description="Skip this many results, for the next page", ge=0)] = 0,
+) -> str:
+    """Find published Saudi court judgments with their official numbers: the Ministry of Justice legal portal
+    (first instance, appeal and Supreme Court; mostly the commercial courts) and the Board of Grievances
+    collections (administrative judiciary 1402–1445H, older commercial and criminal). Search by the facts or point
+    of law, and/or filter by source, level, court, city, Hijri year or number. Returns ids for
+    saudi_judgments_get, with each judgment's number, court, date and an excerpt."""
+    db = _judg()
+    where, args = [], []
+    src = (source or "all").strip().lower()
+    if src in ("moj", "bog"):
+        where.append("j.src = ?")
+        args.append(src)
+    for col, val in (("level", level), ("court", court), ("city", city)):
+        if val.strip():
+            where.append(f"j.{col} LIKE ?")
+            args.append(f"%{val.strip()}%")
+    if year_from:
+        where.append("j.year >= ?")
+        args.append(year_from)
+    if year_to:
+        where.append("j.year <= ?")
+        args.append(year_to)
+    if number.strip():
+        num = number.strip().translate(_DIGITS)
+        where.append("(j.number LIKE ? OR j.case_no LIKE ? OR j.appeal_no LIKE ?)")
+        args += [f"%{num}%"] * 3
+    toks = query_tokens(query.translate(_DIGITS)) if query.strip() else []
+    if not toks and not where:
+        return "اكتب وصف المسألة، أو حدد رقمًا أو جهة أو سنة."
+    cond = (" AND " + " AND ".join(where)) if where else ""
+    rows = []
+    if toks:
+        for joiner in (" AND ", " OR "):
+            match = joiner.join(f'"{t}"*' for t in toks)
+            rows = db.execute(
+                "SELECT j.*, bm25(judgments_fts, 3.0, 1.0) AS score FROM judgments_fts "
+                f"JOIN judgments j ON j.id = judgments_fts.rowid WHERE judgments_fts MATCH ?{cond} "
+                "ORDER BY score LIMIT ? OFFSET ?", [match, *args, limit, offset]).fetchall()
+            if rows:
+                break
+    else:
+        rows = db.execute(f"SELECT j.* FROM judgments j WHERE 1{cond} ORDER BY j.year DESC, j.id LIMIT ? OFFSET ?",
+                          [*args, limit, offset]).fetchall()
+    if not rows:
+        return "لا أحكام مطابقة؛ جرّب كلمات أخرى أو أقل، أو خفّف القيود." + f"\n\n{JUDG_NOTE}"
+    out = []
+    for r in rows:
+        head = f"**[{r['id']}] {r['title'] or 'حكم'}**"
+        bits = [f"- الجهة: {_judg_label(r)}"]
+        if r["src"] == "moj":
+            bits.append(f"- رقم الحكم: {r['number'] or '—'} — التاريخ: {r['date_h'] or '—'}هـ")
+        else:
+            bits.append(f"- رقم القضية: {r['case_no'] or '—'} — الحكم الابتدائي: {r['number'] or '—'}"
+                        f" — حكم الاستئناف: {r['appeal_no'] or '—'} — الجلسة: {r['date_h'] or '—'}")
+            bits.append(f"- المجموعة: {r['collection']}")
+        if r["summary"]:
+            bits.append(f"- {'الملخص' if r['src'] == 'bog' else 'من المنطوق'}: {r['summary']}")
+        out.append(head + "\n" + "\n".join(bits))
+    more = f"\n\nللمزيد: offset={offset + len(rows)}" if len(rows) == limit else ""
+    return "\n\n".join(out) + more + f"\n\n{JUDG_NOTE}"
+
+
+def saudi_judgments_get(
+    judgment_id: Annotated[int, Field(description="The id in square brackets from saudi_judgments_search", ge=1)],
+) -> str:
+    """Read one published Saudi court judgment in full: its official numbers, court and date, the full text (or
+    facts and reasons for Board of Grievances judgments), any appeal ruling, and a link to the official page."""
+    r = _judg().execute("SELECT * FROM judgments WHERE id = ?", (judgment_id,)).fetchone()
+    if not r:
+        n = _judg().execute("SELECT v FROM info WHERE k = 'count'").fetchone()[0]
+        return f"لا يوجد حكم بهذا المعرّف (1–{n})."
+    b = _judg_body(judgment_id)
+    parts = [f"**{r['title'] or 'حكم'}**", f"- الجهة: {_judg_label(r)}"]
+    if r["src"] == "moj":
+        parts.append(f"- رقم الحكم: {r['number'] or '—'} — التاريخ: {r['date_h'] or '—'}هـ")
+        if r["appeal_no"]:
+            parts.append(f"- الاستئناف: {r['appeal_no']} — {r['appeal_court'] or ''} {r['appeal_date'] or ''}")
+    else:
+        parts.append(f"- المجموعة: {r['collection']}")
+        parts.append(f"- رقم القضية: {r['case_no'] or '—'} — الحكم الابتدائي: {r['number'] or '—'} — "
+                     f"حكم الاستئناف: {r['appeal_no'] or '—'} — تاريخ الجلسة: {r['date_h'] or '—'}")
+        if r["summary"]:
+            parts.append(f"\n**الملخص:** {r['summary']}")
+        if r["rules"]:
+            parts.append(f"**الأنظمة المطبقة:** {r['rules']}")
+    names = [("text", "نص الحكم"), ("facts", "الوقائع"), ("reasons", "الأسباب"), ("ruling", "المنطوق"),
+             ("operative", "المنطوق"), ("appeal_text", "حكم الاستئناف"), ("appeal_reasons", "أسباب الاستئناف"),
+             ("appeal_ruling", "منطوق الاستئناف")]
+    for k, label in names:
+        if b.get(k):
+            parts.append(f"\n**{label}:**\n{b[k]}")
+    if r["src"] == "bog" and not (b.get("facts") or b.get("reasons")):
+        parts.append("\n(هذه المجموعة منشورة ملفاتِ PDF دون نص؛ النص في الرابط الرسمي أدناه.)")
+    parts.append(f"\nالرابط الرسمي: {_judg_link(r)}\n\n{JUDG_NOTE}")
+    return "\n".join(parts)
+
+
 # ---- MCP over Streamable HTTP (stateless, JSON responses) ----
 TOOLS = {
     "saudi_laws_list_laws": ("قائمة الأنظمة", saudi_laws_list_laws),
@@ -1320,6 +1499,8 @@ TOOLS = {
     "saudi_stats_query": ("استعلام إحصائي", saudi_stats_query),
     "saudi_cases_search": ("البحث في أحكام المحاكم التجارية", saudi_cases_search),
     "saudi_cases_get": ("نص حكم تجاري", saudi_cases_get),
+    "saudi_judgments_search": ("البحث في الأحكام القضائية المنشورة", saudi_judgments_search),
+    "saudi_judgments_get": ("نص حكم قضائي", saudi_judgments_get),
 }
 PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 _JSON = {int: "integer", str: "string", bool: "boolean", float: "number"}
