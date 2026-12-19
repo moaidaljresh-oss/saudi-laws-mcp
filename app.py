@@ -1313,7 +1313,7 @@ def saudi_cases_get(
 # Pulled from laws.moj.gov.sa (البوابة القانونية، وزارة العدل) and bog.gov.sa (المدونات القضائية، ديوان المظالم),
 # which publish them as open data. Built by scripts/build_judgments.py: an index (metadata, excerpts, FTS5) plus
 # full texts in shards of 200, all under data/judgments/<version>/ and fetched on demand.
-JUDG_VERSION = "v1"
+JUDG_VERSION = "v2"
 JUDG_BASE = os.environ.get(
     "JUDGMENTS_BASE_URL",
     f"https://raw.githubusercontent.com/moaidaljresh-oss/saudi-laws-mcp/main/data/judgments/{JUDG_VERSION}")
@@ -1363,6 +1363,8 @@ def _judg_label(r) -> str:
         kind = f" — {r['level']}" if r["level"] else ""
         return f"ديوان المظالم{kind}"
     level = {"ابتدائي": "الدرجة الأولى", "استئناف": "الاستئناف", "عليا": "المحكمة العليا"}.get(r["level"], "")
+    if level and level in (r["court"] or ""):
+        level = ""
     return f"{r['court'] or 'وزارة العدل'}، {r['city'] or ''} ({level})".replace("، (", " (")
 
 
