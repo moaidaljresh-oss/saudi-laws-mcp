@@ -1365,7 +1365,8 @@ def _judg_label(r) -> str:
     level = {"ابتدائي": "الدرجة الأولى", "استئناف": "الاستئناف", "عليا": "المحكمة العليا"}.get(r["level"], "")
     if level and level in (r["court"] or ""):
         level = ""
-    return f"{r['court'] or 'وزارة العدل'}، {r['city'] or ''} ({level})".replace("، (", " (")
+    where = "، ".join(x for x in (r["court"] or "وزارة العدل", r["city"]) if x)
+    return f"{where} ({level})" if level else where
 
 
 def _judg_link(r) -> str:
